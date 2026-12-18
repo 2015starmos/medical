@@ -218,6 +218,7 @@ body.tall .meter{position:static}
       <option value="ai">AI 引擎（Gemini）</option>
     </select>
   </label>
+  <label class="chk full" style="flex-direction:row;font-size:14px;color:var(--text)"><input type="checkbox" id="far"> 📢 遠距收音（收喇叭、會議室、離比較遠的人）</label>
   <div id="hint"></div>
 </div>
 <div class="tools stk" id="tools">
@@ -431,7 +432,7 @@ const S = {
   fast: store.get('fast',true), auto: store.get('auto',true), diar: store.get('diar',true), saveAudio: store.get('saveAudio',true),
   sens: store.get('sens',5), pause: store.get('pause',700), maxSeg: store.get('maxSeg',12),
   timeMode: store.get('timeMode','clock'), keepAwake: store.get('keepAwake',true), fs: store.get('fs',20), showSrc: store.get('showSrc',true),
-  wsNoRec: store.get('wsNoRec',false)
+  wsNoRec: store.get('wsNoRec',false), far: store.get('far',false)
 };
 function save(k){ store.set(k,S[k]); }
 
@@ -777,6 +778,7 @@ class Segmenter{
     let on,off;
     if(!S.auto){ on=SENS[S.sens-1]; off=on*0.75; }
     else if(!this.hist.length){ on=Infinity; off=0.009; }
+    else if(S.far){ on=Math.max(0.0025,this.noise*2.4); off=Math.max(0.0018,this.noise*1.6); } // 遠距：門檻放低
     else { on=Math.max(0.004,this.noise*3.2); off=Math.max(0.003,this.noise*2); }
     if(!this.inSpeech){
       if(rms>on){ this.inSpeech=true; this.seg=this.pre.concat([f]); this.segLen=this.preLen+ds.length; this.silence=0; this.voiced=ms; this.pre=[]; this.preLen=0; }
@@ -901,7 +903,13 @@ async function startCapture(stream, withSeg, withSave, pre){
   const ctx=pre||newCtx();
   try{ await ctx.resume(); }catch(e){}
   const src=ctx.createMediaStreamSource(stream), proc=ctx.createScriptProcessor(4096,1,1), mute=ctx.createGain();
-  mute.gain.value=0; src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  mute.gain.value=0;
+  if(S.far){ // 遠距：先放大 3 倍，再用壓縮器避免近距離大聲時爆音
+    const boost=ctx.createGain(); boost.gain.value=3;
+    const comp=ctx.createDynamicsCompressor(); comp.threshold.value=-20; comp.knee.value=10; comp.ratio.value=6; comp.attack.value=0.005; comp.release.value=0.2;
+    src.connect(boost); boost.connect(comp); comp.connect(proc);
+  } else src.connect(proc);
+  proc.connect(mute); mute.connect(ctx.destination);
   const pos0=Math.round(cur.durMs*SPM);
   cap={frames:0,loud:0,ctx,src,proc,mute,stream,pos:pos0, writer: withSave?new AudioWriter(cur.id,pos0):null, seg: withSeg?new Segmenter(enqueueSeg):null, last:0};
   if(withSave){ cur.hasAudio=true; }
@@ -994,7 +1002,7 @@ async function start(){
   // 一定要在按下按鈕的當下建立音訊，iPhone 才不會把它暫停
   let pre=null; if(eng==='ai'||wsRec){ try{ pre=newCtx(); }catch(e){} }
   if(eng==='ai'||wsRec){
-    try{ stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}}); }
+    try{ stream=await navigator.mediaDevices.getUserMedia({audio: S.far ? {echoCancellation:false,noiseSuppression:false,autoGainControl:true} : {echoCancellation:true,noiseSuppression:true,autoGainControl:true}}); }
     catch(e){ if(pre) try{ pre.close(); }catch(_){} micBlocked(e); return; }
   }
   // 新的一段錄音：時間軸接在這場最後面
@@ -1213,6 +1221,7 @@ $('fileIn').onchange=async()=>{
   busy=false;
 };
 async function transcribeFile(pcm){
+  let wl=null; if(navigator.wakeLock){ try{ wl=await navigator.wakeLock.request('screen'); }catch(e){} }
   // 用自動斷句找出說話段落，再合併成約 3 分鐘一批，在停頓處切開
   const segs=[]; const sg=new Segmenter(s=>segs.push(s));
   const saveAuto=S.auto; S.auto=true;
@@ -1250,6 +1259,7 @@ async function transcribeFile(pcm){
     }catch(e){ ph.state='err'; ph.err='第 '+(k+1)+' 段失敗：'+e.message; renderLine(ph); }
     persist();
   }
+  if(wl){ try{ wl.release(); }catch(e){} }
   status('轉寫完成，可點文字聽原音、按 ✎ 修改'); toast('轉寫完成 ♡'); persist(true); renderAll();
 }
 
@@ -1362,6 +1372,7 @@ function updateHint(){
   let h=eng==='ws'?'使用 <b>瀏覽器內建辨識</b>（免費）':'使用 <b>AI 引擎 Gemini</b>（約 1–3 秒延遲）';
   if(L.tw) h+='・原文用漢字書寫，並即時翻成國語'; else if(needsTranslate()) h+='・翻譯需 Gemini 金鑰';
   if(eng==='ai'&&S.diar) h+='・自動標示說話者';
+  if(S.far) h+= eng==='ws' ? '・<span style="color:var(--warn)">遠距收音建議改用 AI 引擎，內建辨識無法調整收音</span>' : '・遠距收音中（放大＋降低門檻）';
   if(S.engine==='ws'&&eng==='ai') h+=!SR?'・此瀏覽器不支援內建辨識，已改用 AI':'・此語言內建辨識不支援，已改用 AI';
   if((eng==='ai'||needsTranslate())&&!S.key) h+='・<span style="color:var(--warn)">尚未設定 API 金鑰</span>';
   $('hint').innerHTML=h;
@@ -1381,7 +1392,7 @@ elModel.onchange=()=>{ S.model=elModel.value; save('model'); elMC.style.display=
 elMC.oninput=()=>{ S.modelCustom=elMC.value; save('modelCustom'); noThinkCfg=false; };
 function bindChk(id, after){ $(id).checked=S[id]; $(id).onchange=e=>{ S[id]=e.target.checked; save(id); after&&after(); }; }
 function applyAuto(){ ['sens','pause','maxSeg'].forEach(i=>$(i).disabled=S.auto); $('manualNote').style.display=S.auto?'block':'none'; }
-bindChk('fast'); bindChk('keepAwake'); bindChk('diar',updateHint); bindChk('saveAudio'); bindChk('auto',applyAuto); applyAuto();
+bindChk('fast'); bindChk('far',updateHint); bindChk('keepAwake'); bindChk('diar',updateHint); bindChk('saveAudio'); bindChk('auto',applyAuto); applyAuto();
 function rangeBind(id,label,fmt){ const el=$(id); el.value=S[id]; $(label).textContent=fmt(S[id]); el.oninput=()=>{ S[id]=+el.value; save(id); $(label).textContent=fmt(S[id]); }; }
 rangeBind('sens','sensVal',v=>v+' / 10'); rangeBind('pause','pauseVal',v=>(v/1000).toFixed(1)+' 秒'); rangeBind('maxSeg','maxVal',v=>v+' 秒');
 $('timeMode').value=S.timeMode; $('timeMode').onchange=e=>{ S.timeMode=e.target.value; save('timeMode'); renderAll(); };
